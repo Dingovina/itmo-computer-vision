@@ -1,23 +1,22 @@
-"""Planar object tracking on video using keypoints and homography.
+"""Трекинг планарного объекта на видео по ключевым точкам и гомографии.
 
-The tracker follows the classic "detect - match - homography" scheme,
-re-detecting the object independently on every frame (no temporal model):
+Трекер построен по классической схеме «детект — сопоставить — гомография»:
+объект заново обнаруживается на каждом кадре (без временной модели):
 
-1. The first video frame is a close-up of the object. Keypoints and
-   descriptors are extracted from it once and stored as the reference model.
-   The object boundaries are assumed to coincide with the frame borders,
-   so the reference quadrilateral is the whole first frame.
-2. On each subsequent frame keypoints/descriptors are detected again and
-   matched against the reference (Brute-Force matcher, kNN with k = 2,
-   Lowe ratio test).
-3. A homography reference -> frame is estimated from the matched pairs with
-   RANSAC. If enough inliers support it and the mapped quadrilateral is
-   geometrically sane, the object is considered tracked and its projected
-   corner positions are returned.
+1. Первый кадр видео — крупный план объекта. Ключевые точки и дескрипторы
+   снимаются с него один раз и образуют референсную модель. Границы объекта
+   считаются совпадающими с границами кадра, поэтому референсный
+   четырёхугольник — это весь первый кадр.
+2. На каждом следующем кадре точки/дескрипторы ищутся заново и
+   сопоставляются с референсом (Brute-Force, kNN при k = 2, критерий Лоу).
+3. По согласованным парам оценивается гомография референс → кадр (RANSAC).
+   Если её поддерживают достаточно инлайеров и спроецированный
+   четырёхугольник геометрически правдоподобен — объект считается
+   найденным, возвращаются координаты его углов.
 
-Core module only: no I/O besides reading frames in ``track_video`` and no
-rendering. Used by ``main.py`` (single video CLI) and ``evaluate.py``
-(batch comparison).
+Только ядро: помимо чтения кадров в ``track_video`` — никакого I/O и
+никакого рендера. Используется ``main.py`` (CLI одного видео) и
+``evaluate.py`` (батч-сравнение конфигураций).
 """
 
 import time
@@ -26,83 +25,83 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-# cv2 5.x detector objects have no usable ``normType`` attribute, so the
-# descriptor norm is selected from the detector kind explicitly.
-_NORMS = {"sift": cv2.NORM_L2, "orb": cv2.NORM_HAMMING}
-
-# A homography fit on very few inliers is almost always degenerate (it can
-# reproject its own 4 points with zero error yet collapse the quadrilateral),
-# so at least this many inliers are required to accept a detection.
+# Гомография, подогнанная на малом числе инлайеров, почти всегда вырождена
+# (она может репроецировать свои же 4 точки с нулевой ошибкой, но дать
+# схлопнутый четырёхугольник), поэтому для принятия детекции требуется
+# хотя бы столько инлайеров.
 DEFAULT_MIN_INLIERS = 8
 
-# Sanity bounds for the mapped quadrilateral, as fractions of the reference
-# area / frame size. Tuned so that every degenerate fit observed on the test
-# videos is rejected while genuine detections pass.
+# Границы правдоподобия четырёхугольника — доли площади референса / размера
+# кадра. Подобраны так, чтобы все вырожденные подгонки, встреченные на
+# тестовых видео, отбрасывались, а настоящие детекции проходили.
 MIN_AREA_RATIO = 0.005
 MAX_AREA_RATIO = 8.0
 
 
 @dataclass
 class TrackResult:
-    """Outcome of locating the reference object on a single frame."""
+    """Результат локации референсного объекта на одном кадре."""
 
     tracked: bool
-    # Object corners in frame coordinates (float32, shape (4, 2)), ordered
-    # top-left, top-right, bottom-right, bottom-left. None when not tracked.
+    # Углы объекта в координатах кадра (float32, форма (4, 2)), порядок:
+    # левый-верхний, правый-верхний, правый-нижний, левый-нижний.
+    # None, если объект не найден.
     corners: np.ndarray | None
     good_matches: int
     inliers: int
-    # Wall time of ``process()`` in milliseconds (rendering excluded).
+    # Время работы ``process()`` в миллисекундах (без рендера).
     ms: float = 0.0
-
-
-def _create_detector(kind, nfeatures):
-    """Create a keypoint detector of the given kind ("sift" or "orb")."""
-    if kind == "sift":
-        return cv2.SIFT_create(nfeatures=nfeatures)
-    if kind == "orb":
-        return cv2.ORB_create(nfeatures=nfeatures)
-    raise ValueError(f"Unknown detector kind: {kind!r} (expected 'sift' or 'orb')")
+    # True, если детекция перенесена с предыдущего кадра оптическим потоком
+    # Лукаса–Канаде, а не получена свежей ре-детекцией.
+    via_lk: bool = False
 
 
 class ObjectTracker:
-    """Tracks the object shown on a video's first frame across the video.
+    """Отслеживает объект с первого кадра видео по всему ролику.
 
-    :param detector: "sift" or "orb"
-    :param nfeatures: max keypoints per frame
-    :param ratio: Lowe ratio-test threshold (good if best < ratio * second)
-    :param min_inliers: minimum RANSAC inliers to accept a homography
-    :param reproj_thresh: RANSAC reprojection threshold, pixels
-    :param usac: use USAC/MAGSAC instead of classic RANSAC (slower, sturdier)
-    :param upscale: retry failed frames at Nx zoom, e.g. 2.0 (1.0 = off)
+    :param nfeatures: максимум ключевых точек на кадр
+    :param ratio: порог критерия Лоу (совпадение верно, если
+        best < ratio * second)
+    :param min_inliers: минимум инлайеров RANSAC для принятия гомографии
+    :param reproj_thresh: порог репроекции RANSAC, пиксели
+    :param usac: использовать USAC/MAGSAC вместо классического RANSAC
+        (медленнее, устойчивее)
+    :param upscale: повторять неудачные кадры на увеличении Nx, напр. 2.0
+        (1.0 = выключено)
+    :param lk_fallback: переносить детекцию через неудачные кадры
+        оптическим потоком Лукаса–Канаде вместо объявления LOST
     """
 
-    def __init__(self, detector="sift", nfeatures=4000, ratio=0.8,
+    def __init__(self, nfeatures=4000, ratio=0.8,
                  min_inliers=DEFAULT_MIN_INLIERS, reproj_thresh=4.0,
-                 usac=False, upscale=1.0):
-        if detector not in _NORMS:
-            raise ValueError(f"Unknown detector kind: {detector!r}")
-        self.kind = detector
-        self.detector = _create_detector(detector, nfeatures)
-        self.matcher = cv2.BFMatcher(_NORMS[detector])
+                 usac=False, upscale=1.0, lk_fallback=False):
+        self.detector = cv2.SIFT_create(nfeatures=nfeatures)
+        self.matcher = cv2.BFMatcher(cv2.NORM_L2)
         self.ratio = ratio
         self.min_inliers = min_inliers
         self.reproj_thresh = reproj_thresh
-        # Enhanced mode switches: USAC/MAGSAC is a more thorough (and slower)
-        # robust estimator than classic RANSAC; upscaling retries hard frames
-        # at a higher resolution to find small/distant objects.
+        # Переключатели enhanced-режима: USAC/MAGSAC — более основательный
+        # (и более дорогой) робастный оценщик, чем классический RANSAC;
+        # апскейл повторяет трудные кадры в большем разрешении, чтобы найти
+        # мелкий/далёкий объект.
         self.h_method = cv2.USAC_MAGSAC if usac else cv2.RANSAC
         self.upscale = upscale
+        # Состояние LK-фолбэка: корреспонденции (индекс дескриптора
+        # референса -> точка кадра), принятые на предыдущем кадре.
+        self.lk_fallback = lk_fallback
+        self._prev_gray = None
+        self._prev_ref_idx = None
+        self._prev_pts = None
         self.ref_kp = []
         self.ref_des = None
-        self.ref_corners = None  # (4, 1, 2) float32, same order as TrackResult.corners
+        self.ref_corners = None  # (4, 1, 2) float32, тот же порядок, что в TrackResult.corners
         self.ref_area = 0.0
 
     def set_reference(self, frame_bgr):
-        """Build the reference model from the object's close-up frame.
+        """Строит референсную модель по крупному плану объекта.
 
-        The whole frame is treated as the object, per the assignment: the
-        first video frame is a close-up of the object.
+        Весь кадр считается объектом — так требует задание: первый кадр
+        видео является крупным планом объекта.
         """
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         self.ref_kp, self.ref_des = self.detector.detectAndCompute(gray, None)
@@ -115,12 +114,16 @@ class ObjectTracker:
             [[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32
         ).reshape(4, 1, 2)
         self.ref_area = float(w * h)
-        # Note: the first SIFT call pays a one-off lazy-init cost (~0.6 s);
-        # it lands here, in reference detection, not in per-frame timing.
+        self._prev_gray = None
+        self._prev_ref_idx = None
+        self._prev_pts = None
+        # Первый вызов SIFT платит разовую цену ленивой инициализации
+        # (~0.6 с); она ложится сюда, в детекцию референса, а не в
+        # по-кадровый тайминг.
         return len(self.ref_kp)
 
     def process(self, frame_bgr):
-        """Locate the reference object on one frame."""
+        """Ищет референсный объект на одном кадре."""
         start = time.perf_counter()
         result = TrackResult(tracked=False, corners=None, good_matches=0, inliers=0)
         if self.ref_des is None:
@@ -128,101 +131,175 @@ class ObjectTracker:
 
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         kp, des = self.detector.detectAndCompute(gray, None)
-        located = False
-        if des is not None and len(kp) >= 2:
-            located = self._locate(kp, des, frame_bgr.shape, result)
 
-            # Second chance for small/distant objects: re-detect on an
-            # upscaled frame and bring the coordinates back to frame scale.
+        located, state = False, None  # (индексы референса, точки кадра) подгонки
+        if des is not None and len(kp) >= 2:
+            located, state = self._locate(kp, des, frame_bgr.shape, result)
+
+            # Второй шанс для мелкого/далёкого объекта: повторная детекция
+            # на увеличенном кадре с пересчётом координат обратно в масштаб
+            # кадра.
             if not located and self.upscale > 1.0:
                 big = cv2.resize(gray, None, fx=self.upscale, fy=self.upscale,
                                  interpolation=cv2.INTER_CUBIC)
                 kp_big, des_big = self.detector.detectAndCompute(big, None)
                 if des_big is not None and len(kp_big) >= 2:
-                    located = self._locate(kp_big, des_big, frame_bgr.shape,
-                                           result, inv_scale=1.0 / self.upscale)
+                    located, state = self._locate(kp_big, des_big,
+                                                  frame_bgr.shape, result,
+                                                  inv_scale=1.0 / self.upscale)
+
+        # LK-фолбэк: когда ре-детекция не сработала, но объект трекался на
+        # предыдущем кадре, переносим его корреспонденции вперёд.
+        if not located and self.lk_fallback and self._prev_pts is not None:
+            located, state = self._lk_propagate(gray, frame_bgr.shape, result)
+            if located:
+                result.via_lk = True
+
+        if located:
+            result.tracked = True
+            self._prev_gray = gray
+            self._prev_ref_idx, self._prev_pts = state
+        else:
+            self._prev_gray = None
+            self._prev_ref_idx = None
+            self._prev_pts = None
 
         result.ms = (time.perf_counter() - start) * 1000.0
         return result
 
     def _locate(self, kp, des, frame_shape, result, inv_scale=1.0):
-        """Match descriptors against the reference and fit the homography.
+        """Сопоставляет дескрипторы с референсом и подгоняет гомографию.
 
-        Keypoint coordinates are multiplied by ``inv_scale`` first, so an
-        upscaled detection pass lands in the normal frame coordinate system.
-        Returns True and fills ``result`` on a successful, sane fit.
+        Координаты ключевых точек сначала умножаются на ``inv_scale`` —
+        детекция на увеличенном кадре попадает в обычную систему координат
+        кадра. Возвращает ``(tracked, state)``, где ``state`` — инлайерные
+        корреспонденции ``(индексы референса, точки кадра)`` этой подгонки,
+        либо None, если кадр не оттрекался.
         """
-        # kNN over descriptors: query = current frame, train = reference.
+        # kNN по дескрипторам: query = текущий кадр, train = референс.
         pairs = self.matcher.knnMatch(des, self.ref_des, k=2)
         good = [
             m for m, n in (p for p in pairs if len(p) == 2)
             if m.distance < self.ratio * n.distance
         ]
-        # A weak match is exactly what triggers the upscaled retry, so keep
-        # whichever of the two passes found more correspondences.
+        # Слабое совпадение — именно то, что запускает апскейл-повтор,
+        # поэтому оставляем тот из двух проходов, который нашёл больше
+        # корреспонденций.
         if len(good) <= result.good_matches:
-            return False
+            return False, None
         result.good_matches = len(good)
 
         if len(good) < 4:
-            return False
+            return False, None
         frame_pts = np.float32(
             [kp[m.queryIdx].pt for m in good]).reshape(-1, 1, 2) * inv_scale
         ref_pts = np.float32(
             [self.ref_kp[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-        # Direction reference -> frame so the reference corners can be
-        # projected into the current frame.
+        # Направление референс -> кадр, чтобы углы референса можно было
+        # спроецировать в текущий кадр.
         h_mat, mask = cv2.findHomography(
             ref_pts, frame_pts, self.h_method, self.reproj_thresh
         )
         if h_mat is None:
-            return False
+            return False, None
         result.inliers = int(mask.sum())
         quad = cv2.perspectiveTransform(self.ref_corners, h_mat).reshape(4, 2)
-        if result.inliers >= self.min_inliers and self._quad_is_sane(
+        if result.inliers < self.min_inliers or not self._quad_is_sane(
             quad, frame_shape
         ):
-            result.tracked = True
-            result.corners = quad
-            return True
-        return False
+            return False, None
+        result.tracked = True
+        result.corners = quad
+        inliers = mask.reshape(-1).astype(bool)
+        ref_idx = np.array([m.trainIdx for m in good])[inliers]
+        return True, (ref_idx, frame_pts.reshape(-1, 2)[inliers])
+
+    def _lk_propagate(self, gray, frame_shape, result):
+        """Переносит корреспонденции прошлого кадра через неудачный кадр.
+
+        Точки перемещаются оптическим потоком Лукаса–Канаде и фильтруются
+        проверкой forward-backward, затем гомография заново строится к
+        точкам РЕФЕРЕНСА, которым они соответствуют (а не к прошлому
+        кадру) — это ограничивает дрейф.
+        """
+        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
+        prev_pts = self._prev_pts.reshape(-1, 1, 2)
+        fwd, st_f, _ = cv2.calcOpticalFlowPyrLK(
+            self._prev_gray, gray, prev_pts, None,
+            winSize=(21, 21), maxLevel=3, criteria=criteria)
+        st_f = st_f.reshape(-1).astype(bool)
+        if st_f.sum() < 4:
+            return False, None
+        pts_prev = prev_pts.reshape(-1, 2)[st_f]
+        pts_fwd = fwd.reshape(-1, 2)[st_f]
+        ref_idx = self._prev_ref_idx[st_f]
+
+        bwd, st_b, _ = cv2.calcOpticalFlowPyrLK(
+            gray, self._prev_gray, pts_fwd.reshape(-1, 1, 2), None,
+            winSize=(21, 21), maxLevel=3, criteria=criteria)
+        fb_ok = st_b.reshape(-1).astype(bool) & (
+            np.linalg.norm(bwd.reshape(-1, 2) - pts_prev, axis=1) < 2.0)
+        if fb_ok.sum() < 4:
+            return False, None
+        pts_prev = pts_prev[fb_ok]
+        pts_fwd = pts_fwd[fb_ok]
+        ref_idx = ref_idx[fb_ok]
+        result.good_matches = int(fb_ok.sum())
+
+        ref_pts = np.float32(
+            [self.ref_kp[i].pt for i in ref_idx]).reshape(-1, 1, 2)
+        h_mat, mask = cv2.findHomography(
+            ref_pts, pts_fwd.reshape(-1, 1, 2), self.h_method, self.reproj_thresh)
+        if h_mat is None:
+            return False, None
+        result.inliers = int(mask.sum())
+        quad = cv2.perspectiveTransform(self.ref_corners, h_mat).reshape(4, 2)
+        if result.inliers < self.min_inliers or not self._quad_is_sane(
+            quad, frame_shape
+        ):
+            return False, None
+        result.tracked = True
+        result.corners = quad
+        inliers = mask.reshape(-1).astype(bool)
+        return True, (ref_idx[inliers], pts_fwd[inliers])
 
     def _quad_is_sane(self, quad, frame_shape):
-        """Reject degenerate homographies by three geometry checks.
+        """Отсекает вырожденные гомографии тремя геометрическими проверками.
 
-        A homography fit on 4 near-collinear points can reproject its own
-        points perfectly yet produce a collapsed or far-off quadrilateral.
+        Подгонка по 4 почти коллинеарным точкам может идеально
+        репроецировать свои же точки, но дать схлопнутый или улетевший
+        четырёхугольник.
         """
         h, w = frame_shape[:2]
-        # 1) Convexity: cross products of consecutive edges share the sign.
+        # 1) Выпуклость: векторные произведения соседних рёбер одного знака.
         edges = np.roll(quad, -1, axis=0) - quad
         nxt = np.roll(edges, -1, axis=0)
         cross = edges[:, 0] * nxt[:, 1] - edges[:, 1] * nxt[:, 0]
         if not (np.all(cross > 0) or np.all(cross < 0)):
             return False
-        # 2) Area bounds (shoelace formula).
+        # 2) Границы площади (формула шнурования).
         x, y = quad[:, 0], quad[:, 1]
         area = 0.5 * abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))
         if not (MIN_AREA_RATIO * self.ref_area <= area <= MAX_AREA_RATIO * self.ref_area):
             return False
-        # 3) Corners within roughly one frame size of the frame center.
+        # 3) Углы не дальше ~размера кадра от центра кадра.
         if np.any(np.abs(x - w / 2) > w) or np.any(np.abs(y - h / 2) > h):
             return False
         return True
 
 
 def track_video(video_path, tracker=None, **tracker_kwargs):
-    """Yield ``(frame_index, frame_bgr, TrackResult)`` for a whole video.
+    """Генерирует ``(номер_кадра, кадр, TrackResult)`` для всего видео.
 
-    Frame 0 is consumed here: per the assignment it is the close-up of the
-    object, so it becomes the reference model. It is yielded with a synthetic
-    TrackResult whose quadrilateral covers the whole frame. Frames 1..N are
-    yielded with real tracking results, until ``read()`` fails (the frame
-    count reported by video metadata is not trusted).
+    Кадр 0 расходуется здесь: по заданию это крупный план объекта, поэтому
+    он становится референсной моделью. Он выдаётся с синтетическим
+    TrackResult, четырёхугольник которого покрывает весь кадр. Кадры 1..N
+    выдаются с настоящими результатами трекинга, пока ``read()`` не
+    потерпит неудачу (числу кадров из метаданных видео доверять нельзя).
 
-    :param video_path: path to the input video
-    :param tracker: optional pre-configured ObjectTracker
-    :param tracker_kwargs: passed to ObjectTracker when ``tracker`` is None
+    :param video_path: путь к входному видео
+    :param tracker: опционально, уже настроенный ObjectTracker
+    :param tracker_kwargs: передаются в ObjectTracker, если ``tracker`` is None
     """
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():

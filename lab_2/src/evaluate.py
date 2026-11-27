@@ -1,19 +1,21 @@
-"""Batch evaluation: all test videos x both detectors.
+"""Батч-оценка: тестовые видео × конфигурации трекинга.
 
-Runs the tracker headlessly over every (video, detector) combination,
-prints an aligned comparison table and saves:
+Один и тот же SIFT-пайплайн оценивается в трёх конфигурациях:
 
-- ``results/comparison.csv`` — one row per combination
-- ``results/comparison.png`` — grouped bars: track percentage and
-  mean processing time per frame
+- ``base``        — простая ре-детекция по кадрам, классический RANSAC;
+- ``enhanced``    — гомография через USAC/MAGSAC + апскейл-повтор ×2;
+- ``enhanced+lk`` — enhanced плюс перенос детекции через неудачные кадры
+  оптическим потоком Лукаса–Канаде.
 
-Usage (from the ``lab_2`` directory)::
+Печатает выровненную таблицу и сохраняет ``results/comparison.csv``
+и групповой график ``results/comparison.png`` (доля трекающихся кадров
+и время на кадр по конфигурациям).
+
+Запуск (из каталога ``lab_2``)::
 
     py src/evaluate.py
-    py src/evaluate.py --usac --upscale 2.0 --tag _enhanced
 """
 
-import argparse
 import csv
 import os
 
@@ -29,16 +31,21 @@ VIDEOS = [
     "test-videos/mona-lisa-blur.avi",
     "test-videos/mona-lisa-blur-extra-credit.avi",
 ]
-DETECTORS = ["sift", "orb"]
+CONFIGS = [
+    ("base", {}),
+    ("enhanced", {"usac": True, "upscale": 2.0}),
+    ("enhanced+lk", {"usac": True, "upscale": 2.0, "lk_fallback": True}),
+]
+COLORS = ["tab:blue", "tab:orange", "tab:green"]
 
 
-def evaluate_video(video_path, detector, **params):
-    """Run the tracker on one video, return aggregate stats (frames 1..N).
+def evaluate_video(video_path, **params):
+    """Прогоняет трекер по одному видео, возвращает агрегаты (кадры 1..N).
 
-    Frame 0 is the reference model by construction and is excluded from
-    the aggregates.
+    Кадр 0 по построению является референсной моделью и в агрегаты не
+    входит.
     """
-    tracker = ObjectTracker(detector=detector, **params)
+    tracker = ObjectTracker(**params)
     tracked = total = 0
     inliers_sum = 0
     ms_sum = 0.0
@@ -52,7 +59,6 @@ def evaluate_video(video_path, detector, **params):
         ms_sum += result.ms
     return {
         "video": os.path.splitext(os.path.basename(video_path))[0],
-        "detector": detector,
         "frames": total,
         "tracked": tracked,
         "track_pct": 100.0 * tracked / total if total else 0.0,
@@ -62,56 +68,46 @@ def evaluate_video(video_path, detector, **params):
 
 
 def main():
-    parser = argparse.ArgumentParser(
-        description="Lab 2: batch comparison of videos x detectors")
-    parser.add_argument("--usac", action="store_true",
-                        help="estimate homography with USAC/MAGSAC")
-    parser.add_argument("--upscale", type=float, default=1.0,
-                        help="retry failed frames at Nx zoom, e.g. 2.0")
-    parser.add_argument("--tag", default="",
-                        help="suffix for output file names, e.g. _enhanced")
-    args = parser.parse_args()
-
-    params = {"usac": args.usac, "upscale": args.upscale}
     os.makedirs("results", exist_ok=True)
     rows = []
     for video in VIDEOS:
-        for detector in DETECTORS:
-            row = evaluate_video(video, detector, **params)
+        for config_name, params in CONFIGS:
+            row = evaluate_video(video, **params)
+            row["config"] = config_name
             rows.append(row)
-            print(f"{row['video']:<32} {row['detector']:<5} "
+            print(f"{row['video']:<32} {row['config']:<12} "
                   f"tracked {row['tracked']}/{row['frames']} "
                   f"({row['track_pct']:5.1f}%)  "
                   f"inliers {row['mean_inliers']:5.1f}  "
                   f"{row['mean_ms']:6.1f} ms/frame")
 
-    csv_path = os.path.join("results", f"comparison{args.tag}.csv")
+    csv_path = os.path.join("results", "comparison.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+        writer = csv.DictWriter(
+            f, fieldnames=["video", "config", "frames", "tracked",
+                           "track_pct", "mean_inliers", "mean_ms"])
         writer.writeheader()
         writer.writerows(rows)
     print(f"\nSaved: {csv_path}")
 
-    chart_path = os.path.join("results", f"comparison{args.tag}.png")
+    chart_path = os.path.join("results", "comparison.png")
     short_names = {
-        "simple_track": "simple_track\n(sample)",
         "mona-lisa": "mona-lisa",
         "mona-lisa-blur": "mona-lisa\n-blur",
         "mona-lisa-blur-extra-credit": "mona-lisa-blur\n-extra-credit",
     }
-    labels = [short_names.get(r["video"], r["video"]) for r in rows[::2]]
+    labels = [short_names.get(r["video"], r["video"]) for r in rows[::3]]
     x = range(len(labels))
-    width = 0.35
+    width = 0.25
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
-    colors = {"sift": "tab:blue", "orb": "tab:orange"}
-    for i, detector in enumerate(DETECTORS):
-        subset = rows[i::2]
-        ax1.bar([xi + (i - 0.5) * width for xi in x],
+    for i, (config_name, _) in enumerate(CONFIGS):
+        subset = rows[i::3]
+        ax1.bar([xi + (i - 1) * width for xi in x],
                 [r["track_pct"] for r in subset],
-                width, label=detector.upper(), color=colors[detector])
-        ax2.bar([xi + (i - 0.5) * width for xi in x],
+                width, label=config_name, color=COLORS[i])
+        ax2.bar([xi + (i - 1) * width for xi in x],
                 [r["mean_ms"] for r in subset],
-                width, label=detector.upper(), color=colors[detector])
+                width, label=config_name, color=COLORS[i])
     ax1.set_xticks(list(x), labels)
     ax1.set_ylabel("Tracked frames, %")
     ax1.set_title("Share of frames with the object tracked")

@@ -1,12 +1,12 @@
-"""Prepend a reference image as the first frame of a video (lab 2 utility).
+"""Добавляет кадр-образец первым кадром видео (утилита ЛР2).
 
-A tracking program expects the first frame of the video to be a close-up
-of the object to track. This script takes the recorded video and a
-separately shot reference photo, fits the photo into the video frame size
-preserving aspect ratio (centered on a black canvas), writes it as frame 0
-and then copies every source frame after it.
+Трекер ожидает, что первый кадр видео является крупным планом
+отслеживаемого объекта. Скрипт берёт снятое видео и отдельное фото-образец,
+вписывает фото в размер кадра с сохранением пропорций (по центру чёрного
+холста), пишет его нулевым кадром и копирует вслед за ним все кадры
+исходного видео.
 
-Run (from the ``lab_2`` directory)::
+Запуск (из каталога ``lab_2``)::
 
     py src/prepare_video.py test-videos/reference.jpg test-videos/my_video.mp4 [-o OUTPUT]
 """
@@ -19,10 +19,10 @@ import numpy as np
 
 
 def fit_centered(image, width, height):
-    """Fit ``image`` into a ``width`` x ``height`` black canvas, centered.
+    """Вписывает ``image`` в чёрный холст ``width`` x ``height`` по центру.
 
-    Scales by ``min(width / W, height / H)`` so the whole image fits
-    without distortion, then centers it; leftover bars stay black.
+    Масштаб ``min(width / W, height / H)`` — изображение целиком помещается
+    без искажения пропорций, затем центрируется; остаток остаётся чёрным.
     """
     img_h, img_w = image.shape[:2]
     scale = min(width / img_w, height / img_h)
@@ -37,12 +37,12 @@ def fit_centered(image, width, height):
 
 
 def run(reference_path, video_path, output=None):
-    """Copy ``video_path`` with ``reference_path`` prepended as frame 0.
+    """Копирует ``video_path``, добавляя ``reference_path`` нулевым кадром.
 
-    :param reference_path: path to the reference image (object close-up)
-    :param video_path: path to the source video
-    :param output: output video path; default is the source path with a
-        ``_prepared`` suffix before the extension
+    :param reference_path: путь к кадру-образцу (крупный план объекта)
+    :param video_path: путь к исходному видео
+    :param output: путь выходного видео; по умолчанию — путь исходника с
+        суффиксом ``_prepared`` перед расширением
     """
     capture = cv2.VideoCapture(video_path)
     if not capture.isOpened():

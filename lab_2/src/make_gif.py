@@ -1,11 +1,11 @@
-"""Assemble a directory of annotated frames into an animated GIF.
+"""Собирает каталог аннотированных кадров в анимированный GIF.
 
-Input frames are the JPEG files written by ``main.py --save-frames``.
-Requires ``pillow`` (see requirements.txt).
+Входные кадры — JPEG-файлы, записанные ``main.py --save-frames``.
+Требует ``pillow`` (см. requirements.txt).
 
-Usage (from the ``lab_2`` directory)::
+Запуск (из каталога ``lab_2``)::
 
-    py src/make_gif.py results/frames_mona-lisa results/mona-lisa_sift.gif
+    py src/make_gif.py results/frames_mona-lisa results/mona-lisa.gif
 """
 
 import argparse
@@ -16,12 +16,12 @@ from PIL import Image
 
 
 def frames_to_gif(frames_dir, out_path, fps=10, scale=0.5):
-    """Save all frames from ``frames_dir`` as an animated GIF.
+    """Сохраняет все кадры из ``frames_dir`` как анимированный GIF.
 
-    :param frames_dir: directory with numbered JPEG frames
-    :param out_path: output ``.gif`` path
-    :param fps: GIF playback rate
-    :param scale: linear size scale applied to the frames
+    :param frames_dir: каталог с пронумерованными JPEG-кадрами
+    :param out_path: путь выходного ``.gif``
+    :param fps: скорость воспроизведения GIF
+    :param scale: линейный масштаб кадров
     """
     paths = sorted(glob.glob(os.path.join(frames_dir, "*.jpg")))
     if not paths:
