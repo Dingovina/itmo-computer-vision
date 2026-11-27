@@ -142,9 +142,7 @@ class ObjectTracker:
 
         located, state = False, None  # инлайерные корреспонденции детекции
 
-        # 1. Ре-детекция: обычный проход, затем повтор на увеличении ×2 —
-        #    мелкому/далёкому объекту на исходном разрешении не хватает
-        #    текстуры.
+        # 1. Ре-детекция: обычный проход, затем повтор на увеличении ×2
         if des is not None and len(kp) >= 2:
             located, state = self._match_and_fit(kp, des, frame_bgr.shape, result)
             if not located and self.upscale > 1.0:
@@ -216,8 +214,7 @@ class ObjectTracker:
 
         Точки перемещаются потоком Лукаса–Канаде и фильтруются проверкой
         forward-backward, затем гомография заново строится к точкам
-        РЕФЕРЕНСА, которым они соответствуют (а не к прошлому кадру) — это
-        ограничивает дрейф.
+        РЕФЕРЕНСА, которым они соответствуют.
         """
         gray_prev, ref_idx_prev, pts_prev = self._lk_state
         prev_pts = pts_prev.reshape(-1, 1, 2)
