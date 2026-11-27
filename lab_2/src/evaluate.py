@@ -1,11 +1,10 @@
 """Батч-оценка: тестовые видео × конфигурации трекинга.
 
-Один и тот же SIFT-пайплайн оценивается в трёх конфигурациях:
+Один и тот же SIFT-пайплайн оценивается в двух конфигурациях:
 
 - ``base``        — простая ре-детекция по кадрам, классический RANSAC;
-- ``enhanced``    — гомография через USAC/MAGSAC + апскейл-повтор ×2;
-- ``enhanced+lk`` — enhanced плюс перенос детекции через неудачные кадры
-  оптическим потоком Лукаса–Канаде.
+- ``enhanced+lk`` — USAC/MAGSAC + апскейл-повтор ×2 + перенос детекции
+  через неудачные кадры оптическим потоком Лукаса–Канаде.
 
 Печатает выровненную таблицу и сохраняет ``results/comparison.csv``
 и групповой график ``results/comparison.png`` (доля трекающихся кадров
@@ -33,10 +32,9 @@ VIDEOS = [
 ]
 CONFIGS = [
     ("base", {}),
-    ("enhanced", {"usac": True, "upscale": 2.0}),
     ("enhanced+lk", {"usac": True, "upscale": 2.0, "lk_fallback": True}),
 ]
-COLORS = ["tab:blue", "tab:orange", "tab:green"]
+COLORS = ["tab:blue", "tab:green"]
 
 
 def evaluate_video(video_path, **params):
@@ -96,16 +94,16 @@ def main():
         "mona-lisa-blur": "mona-lisa\n-blur",
         "mona-lisa-blur-extra-credit": "mona-lisa-blur\n-extra-credit",
     }
-    labels = [short_names.get(r["video"], r["video"]) for r in rows[::3]]
+    labels = [short_names.get(r["video"], r["video"]) for r in rows[::2]]
     x = range(len(labels))
-    width = 0.25
+    width = 0.35
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11, 4))
     for i, (config_name, _) in enumerate(CONFIGS):
-        subset = rows[i::3]
-        ax1.bar([xi + (i - 1) * width for xi in x],
+        subset = rows[i::2]
+        ax1.bar([xi + (i - 0.5) * width for xi in x],
                 [r["track_pct"] for r in subset],
                 width, label=config_name, color=COLORS[i])
-        ax2.bar([xi + (i - 1) * width for xi in x],
+        ax2.bar([xi + (i - 0.5) * width for xi in x],
                 [r["mean_ms"] for r in subset],
                 width, label=config_name, color=COLORS[i])
     ax1.set_xticks(list(x), labels)
