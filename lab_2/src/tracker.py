@@ -1,18 +1,20 @@
 """Трекинг планарного объекта на видео по ключевым точкам и гомографии.
 
 Трекер построен по классической схеме «детект — сопоставить — гомография»:
-объект заново обнаруживается на каждом кадре (без временной модели):
+объект заново обнаруживается на каждом кадре и сверяется с эталоном,
+извлечённым из первого кадра:
 
-1. Первый кадр видео — крупный план объекта. Ключевые точки и дескрипторы
-   снимаются с него один раз и образуют референсную модель. Границы объекта
-   считаются совпадающими с границами кадра, поэтому референсный
-   четырёхугольник — это весь первый кадр.
-2. На каждом следующем кадре точки/дескрипторы ищутся заново и
-   сопоставляются с референсом (Brute-Force, kNN при k = 2, критерий Лоу).
-3. По согласованным парам оценивается гомография референс → кадр (RANSAC).
-   Если её поддерживают достаточно инлайеров и спроецированный
-   четырёхугольник геометрически правдоподобен — объект считается
-   найденным, возвращаются координаты его углов.
+1. Первый кадр видео — крупный план объекта. SIFT извлекает из него
+   ключевые точки и дескрипторы — это референсная модель. Границы объекта
+   считаются равными границам кадра (контракт задания), поэтому
+   референсный четырёхугольник — весь первый кадр.
+2. На каждом следующем кадре точки ищутся заново и сопоставляются с
+   референсом (Brute-Force, kNN при k = 2, критерий Лоу), по парам строится
+   гомография референс → кадр, её инлайеры и геометрические проверки
+   решают, найден объект или кадр объявляется LOST.
+3. Опционально: слабые кадры повторяются на увеличении ×2, а если
+   ре-детекция не сработала вовсе — точки прошлого кадра переносятся
+   оптическим потоком Лукаса–Канаде.
 
 Только ядро: помимо чтения кадров в ``track_video`` — никакого I/O и
 никакого рендера. Используется ``main.py`` (CLI одного видео) и
@@ -31,11 +33,20 @@ import numpy as np
 # хотя бы столько инлайеров.
 DEFAULT_MIN_INLIERS = 8
 
+# Минимум совпадений, при котором имеет смысл подгонять гомографию.
+MIN_GOOD_MATCHES = 4
+
 # Границы правдоподобия четырёхугольника — доли площади референса / размера
 # кадра. Подобраны так, чтобы все вырожденные подгонки, встреченные на
 # тестовых видео, отбрасывались, а настоящие детекции проходили.
 MIN_AREA_RATIO = 0.005
 MAX_AREA_RATIO = 8.0
+
+# Параметры потока Лукаса–Канаде и фильтра forward-backward.
+LK_WIN_SIZE = (21, 21)
+LK_MAX_LEVEL = 3
+LK_CRITERIA = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
+LK_FB_MAX_ERR = 2.0  # px: насколько обратный поток может не дойти до старта
 
 
 @dataclass
@@ -86,12 +97,11 @@ class ObjectTracker:
         # мелкий/далёкий объект.
         self.h_method = cv2.USAC_MAGSAC if usac else cv2.RANSAC
         self.upscale = upscale
-        # Состояние LK-фолбэка: корреспонденции (индекс дескриптора
-        # референса -> точка кадра), принятые на предыдущем кадре.
         self.lk_fallback = lk_fallback
-        self._prev_gray = None
-        self._prev_ref_idx = None
-        self._prev_pts = None
+        # Состояние LK-переноса: (серый прошлый кадр, инлайерные
+        # корреспонденции) — пары «индекс точки референса ↔ точка кадра».
+        # None после каждого LOST.
+        self._lk_state = None
         self.ref_kp = []
         self.ref_des = None
         self.ref_corners = None  # (4, 1, 2) float32, тот же порядок, что в TrackResult.corners
@@ -114,9 +124,7 @@ class ObjectTracker:
             [[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32
         ).reshape(4, 1, 2)
         self.ref_area = float(w * h)
-        self._prev_gray = None
-        self._prev_ref_idx = None
-        self._prev_pts = None
+        self._lk_state = None
         # Первый вызов SIFT платит разовую цену ленивой инициализации
         # (~0.6 с); она ложится сюда, в детекцию референса, а не в
         # по-кадровый тайминг.
@@ -132,136 +140,138 @@ class ObjectTracker:
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         kp, des = self.detector.detectAndCompute(gray, None)
 
-        located, state = False, None  # (индексы референса, точки кадра) подгонки
-        if des is not None and len(kp) >= 2:
-            located, state = self._locate(kp, des, frame_bgr.shape, result)
+        located, state = False, None  # инлайерные корреспонденции детекции
 
-            # Второй шанс для мелкого/далёкого объекта: повторная детекция
-            # на увеличенном кадре с пересчётом координат обратно в масштаб
-            # кадра.
+        # 1. Ре-детекция: обычный проход, затем повтор на увеличении ×2 —
+        #    мелкому/далёкому объекту на исходном разрешении не хватает
+        #    текстуры.
+        if des is not None and len(kp) >= 2:
+            located, state = self._match_and_fit(kp, des, frame_bgr.shape, result)
             if not located and self.upscale > 1.0:
                 big = cv2.resize(gray, None, fx=self.upscale, fy=self.upscale,
                                  interpolation=cv2.INTER_CUBIC)
                 kp_big, des_big = self.detector.detectAndCompute(big, None)
                 if des_big is not None and len(kp_big) >= 2:
-                    located, state = self._locate(kp_big, des_big,
-                                                  frame_bgr.shape, result,
-                                                  inv_scale=1.0 / self.upscale)
+                    located, state = self._match_and_fit(
+                        kp_big, des_big, frame_bgr.shape, result,
+                        inv_scale=1.0 / self.upscale)
 
-        # LK-фолбэк: когда ре-детекция не сработала, но объект трекался на
-        # предыдущем кадре, переносим его корреспонденции вперёд.
-        if not located and self.lk_fallback and self._prev_pts is not None:
-            located, state = self._lk_propagate(gray, frame_bgr.shape, result)
-            if located:
-                result.via_lk = True
+        # 2. LK-перенос: когда ре-детекция не сработала, но объект трекался
+        #    на предыдущем кадре, переносим его корреспонденции потоком.
+        if not located and self.lk_fallback and self._lk_state is not None:
+            located, state = self._flow_propagate(gray, frame_bgr.shape, result)
+            result.via_lk = located
 
+        # 3. Обновляем состояние переноса: оно нужно только после кадра,
+        #    где объект был найден.
         if located:
-            result.tracked = True
-            self._prev_gray = gray
-            self._prev_ref_idx, self._prev_pts = state
+            self._lk_state = (gray, *state)
         else:
-            self._prev_gray = None
-            self._prev_ref_idx = None
-            self._prev_pts = None
+            self._lk_state = None
 
         result.ms = (time.perf_counter() - start) * 1000.0
         return result
 
-    def _locate(self, kp, des, frame_shape, result, inv_scale=1.0):
-        """Сопоставляет дескрипторы с референсом и подгоняет гомографию.
+    def _match_and_fit(self, kp, des, frame_shape, result, inv_scale=1.0):
+        """Ре-детекция: сопоставление с референсом + гомография.
 
-        Координаты ключевых точек сначала умножаются на ``inv_scale`` —
-        детекция на увеличенном кадре попадает в обычную систему координат
-        кадра. Возвращает ``(tracked, state)``, где ``state`` — инлайерные
-        корреспонденции ``(индексы референса, точки кадра)`` этой подгонки,
-        либо None, если кадр не оттрекался.
+        Координаты ключевых точек умножаются на ``inv_scale`` — детекция на
+        увеличенном кадре попадает в обычную систему координат кадра.
+
+        Возвращает ``(tracked, state)``, где ``state`` — инлайерные
+        корреспонденции (индексы референса, точки кадра), либо
+        ``(False, None)``.
         """
-        # kNN по дескрипторам: query = текущий кадр, train = референс.
         pairs = self.matcher.knnMatch(des, self.ref_des, k=2)
-        good = [
-            m for m, n in (p for p in pairs if len(p) == 2)
-            if m.distance < self.ratio * n.distance
-        ]
+        good = []
+        for pair in pairs:
+            if len(pair) == 2 and pair[0].distance < self.ratio * pair[1].distance:
+                good.append(pair[0])
         # Слабое совпадение — именно то, что запускает апскейл-повтор,
         # поэтому оставляем тот из двух проходов, который нашёл больше
         # корреспонденций.
         if len(good) <= result.good_matches:
             return False, None
         result.good_matches = len(good)
-
-        if len(good) < 4:
+        if len(good) < MIN_GOOD_MATCHES:
             return False, None
+
         frame_pts = np.float32(
             [kp[m.queryIdx].pt for m in good]).reshape(-1, 1, 2) * inv_scale
         ref_pts = np.float32(
             [self.ref_kp[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-        # Направление референс -> кадр, чтобы углы референса можно было
-        # спроецировать в текущий кадр.
-        h_mat, mask = cv2.findHomography(
-            ref_pts, frame_pts, self.h_method, self.reproj_thresh
-        )
-        if h_mat is None:
+
+        quad, mask = self._fit_homography(ref_pts, frame_pts, frame_shape, result)
+        if quad is None:
             return False, None
-        result.inliers = int(mask.sum())
-        quad = cv2.perspectiveTransform(self.ref_corners, h_mat).reshape(4, 2)
-        if result.inliers < self.min_inliers or not self._quad_is_sane(
-            quad, frame_shape
-        ):
-            return False, None
+
         result.tracked = True
         result.corners = quad
         inliers = mask.reshape(-1).astype(bool)
         ref_idx = np.array([m.trainIdx for m in good])[inliers]
         return True, (ref_idx, frame_pts.reshape(-1, 2)[inliers])
 
-    def _lk_propagate(self, gray, frame_shape, result):
+    def _flow_propagate(self, gray, frame_shape, result):
         """Переносит корреспонденции прошлого кадра через неудачный кадр.
 
-        Точки перемещаются оптическим потоком Лукаса–Канаде и фильтруются
-        проверкой forward-backward, затем гомография заново строится к
-        точкам РЕФЕРЕНСА, которым они соответствуют (а не к прошлому
-        кадру) — это ограничивает дрейф.
+        Точки перемещаются потоком Лукаса–Канаде и фильтруются проверкой
+        forward-backward, затем гомография заново строится к точкам
+        РЕФЕРЕНСА, которым они соответствуют (а не к прошлому кадру) — это
+        ограничивает дрейф.
         """
-        criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, 0.01)
-        prev_pts = self._prev_pts.reshape(-1, 1, 2)
-        fwd, st_f, _ = cv2.calcOpticalFlowPyrLK(
-            self._prev_gray, gray, prev_pts, None,
-            winSize=(21, 21), maxLevel=3, criteria=criteria)
-        st_f = st_f.reshape(-1).astype(bool)
-        if st_f.sum() < 4:
-            return False, None
-        pts_prev = prev_pts.reshape(-1, 2)[st_f]
-        pts_fwd = fwd.reshape(-1, 2)[st_f]
-        ref_idx = self._prev_ref_idx[st_f]
+        gray_prev, ref_idx_prev, pts_prev = self._lk_state
+        prev_pts = pts_prev.reshape(-1, 1, 2)
 
-        bwd, st_b, _ = cv2.calcOpticalFlowPyrLK(
-            gray, self._prev_gray, pts_fwd.reshape(-1, 1, 2), None,
-            winSize=(21, 21), maxLevel=3, criteria=criteria)
-        fb_ok = st_b.reshape(-1).astype(bool) & (
-            np.linalg.norm(bwd.reshape(-1, 2) - pts_prev, axis=1) < 2.0)
-        if fb_ok.sum() < 4:
+        fwd, st_fwd, _ = cv2.calcOpticalFlowPyrLK(
+            gray_prev, gray, prev_pts, None,
+            winSize=LK_WIN_SIZE, maxLevel=LK_MAX_LEVEL, criteria=LK_CRITERIA)
+        moved = st_fwd.reshape(-1).astype(bool)
+        if moved.sum() < MIN_GOOD_MATCHES:
             return False, None
-        pts_prev = pts_prev[fb_ok]
-        pts_fwd = pts_fwd[fb_ok]
-        ref_idx = ref_idx[fb_ok]
-        result.good_matches = int(fb_ok.sum())
+        pts_fwd = fwd.reshape(-1, 2)[moved]
+        ref_idx = ref_idx_prev[moved]
+
+        # Forward-backward: обратный поток должен вернуть точку на прежнее
+        # место с точностью LK_FB_MAX_ERR.
+        bwd, st_bwd, _ = cv2.calcOpticalFlowPyrLK(
+            gray, gray_prev, pts_fwd.reshape(-1, 1, 2), None,
+            winSize=LK_WIN_SIZE, maxLevel=LK_MAX_LEVEL, criteria=LK_CRITERIA)
+        came_back = st_bwd.reshape(-1).astype(bool) & (
+            np.linalg.norm(bwd.reshape(-1, 2) - pts_prev, axis=1) < LK_FB_MAX_ERR)
+        if came_back.sum() < MIN_GOOD_MATCHES:
+            return False, None
+        pts_fwd = pts_fwd[came_back]
+        ref_idx = ref_idx[came_back]
+        result.good_matches = int(came_back.sum())
 
         ref_pts = np.float32(
             [self.ref_kp[i].pt for i in ref_idx]).reshape(-1, 1, 2)
-        h_mat, mask = cv2.findHomography(
-            ref_pts, pts_fwd.reshape(-1, 1, 2), self.h_method, self.reproj_thresh)
-        if h_mat is None:
+        quad, mask = self._fit_homography(
+            ref_pts, pts_fwd.reshape(-1, 1, 2), frame_shape, result)
+        if quad is None:
             return False, None
-        result.inliers = int(mask.sum())
-        quad = cv2.perspectiveTransform(self.ref_corners, h_mat).reshape(4, 2)
-        if result.inliers < self.min_inliers or not self._quad_is_sane(
-            quad, frame_shape
-        ):
-            return False, None
+
         result.tracked = True
         result.corners = quad
         inliers = mask.reshape(-1).astype(bool)
         return True, (ref_idx[inliers], pts_fwd[inliers])
+
+    def _fit_homography(self, ref_pts, frame_pts, frame_shape, result):
+        """Строит гомографию референс → кадр и проецирует углы референса.
+
+        Заливает ``result.inliers``. Возвращает ``(quad, mask)`` или
+        ``(None, None)``, если подгонка не удалась, инлайеров меньше
+        ``min_inliers`` или квадр не прошёл геометрические проверки.
+        """
+        h_mat, mask = cv2.findHomography(
+            ref_pts, frame_pts, self.h_method, self.reproj_thresh)
+        if h_mat is None:
+            return None, None
+        result.inliers = int(mask.sum())
+        quad = cv2.perspectiveTransform(self.ref_corners, h_mat).reshape(4, 2)
+        if result.inliers < self.min_inliers or not self._quad_is_sane(quad, frame_shape):
+            return None, None
+        return quad, mask
 
     def _quad_is_sane(self, quad, frame_shape):
         """Отсекает вырожденные гомографии тремя геометрическими проверками.
