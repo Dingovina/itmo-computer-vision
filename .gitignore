@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .ipynb_checkpoints/
 .clinerules
+
+# Personal exam-prep notes, not part of the report
+lab_2/defense_theory.md
