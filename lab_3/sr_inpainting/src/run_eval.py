@@ -39,7 +39,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--lr-unknown-dir", required=True, help="DIV2K_valid_LR_unknown_X4")
     parser.add_argument("--out-dir", default="results")
     parser.add_argument("--n-images", type=int, default=8)
-    parser.add_argument("--steps", type=int, default=30, help="шаги диффузии")
+    parser.add_argument("--steps", type=int, default=50, help="шаги диффузии")
     parser.add_argument("--noise-level", type=int, default=20)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--smoke", action="store_true", help="1 изображение, 4 шага")
@@ -114,7 +114,7 @@ def main() -> None:
     import pyiqa
 
     metric_psnr = pyiqa.create_metric("psnr", device=args.device)
-    metric_lpips = pyiqa.create_metric("lpips", device=args.device, test_mode=True)
+    metric_lpips = pyiqa.create_metric("lpips", device=args.device)
     metric_clipiqa = pyiqa.create_metric("clipiqa", device=args.device)
 
     def scores(dist: Image.Image, ref: Image.Image) -> tuple[float, float, float]:

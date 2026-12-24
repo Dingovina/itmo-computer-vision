@@ -49,6 +49,7 @@ def load_pipe(device: str = "cuda"):
     )
     pipe.to(device)
     pipe.set_progress_bar_config(disable=True)
+    pipe.enable_attention_slicing()  # экономия VRAM на 16 ГБ (T4/P100)
     pipe.vae.to(torch.float32)  # decode в fp32: fp16 VAE даёт артефакты/черноту
     return pipe
 
@@ -106,7 +107,8 @@ def masked_upscale(
 
     for i, t in enumerate(timesteps):
         t_prev = timesteps[i + 1] if i + 1 < len(timesteps) else torch.zeros_like(t)
-        latent_input = torch.cat([latents, image], dim=1)  # 4 + 3 = in_channels
+        latent_input = pipe.scheduler.scale_model_input(latents, t)
+        latent_input = torch.cat([latent_input, image], dim=1)  # 4 + 3 = in_channels
         noise_pred = pipe.unet(
             latent_input, t, encoder_hidden_states=empty,
             class_labels=noise_level_tensor.expand(latents.shape[0]), return_dict=False,
