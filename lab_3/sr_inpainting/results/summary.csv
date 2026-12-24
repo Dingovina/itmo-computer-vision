@@ -1,0 +1,13 @@
+degradation,variant,n,psnr,lpips,clipiqa,psnr_in_mask,lpips_in_mask,clipiqa_in_mask
+bicubic,bicubic,8,25.4285,0.4125,0.5219,,,
+bicubic,combo,8,24.5203,0.3572,0.5415,24.3845,0.3432,0.5281
+bicubic,full,8,22.9436,0.2769,0.6848,,,
+bicubic,none,8,25.4285,0.4125,0.5219,,,
+realesrgan,bicubic,8,24.6229,0.6024,0.4205,,,
+realesrgan,combo,8,24.3814,0.5249,0.3707,24.4138,0.4955,0.3507
+realesrgan,full,8,23.4976,0.4348,0.5074,,,
+realesrgan,none,8,24.6229,0.6024,0.4205,,,
+unknown,bicubic,8,22.1589,0.5523,0.4017,,,
+unknown,combo,8,21.9612,0.4994,0.4339,22.0835,0.4806,0.4319
+unknown,full,8,21.2034,0.4083,0.5732,,,
+unknown,none,8,22.1589,0.5523,0.4017,,,
