@@ -1,0 +1,8 @@
+# В Colab torch/torchvision уже предустановлены; версии не фиксируем,
+# т.к. код должен работать и на локальном Python 3.15, и в Colab.
+torch>=2.0
+torchvision>=0.15
+numpy
+matplotlib
+pillow
+kagglehub

@@ -5,3 +5,9 @@ __pycache__/
 
 # Personal exam-prep notes, not part of the report
 lab_2/defense_theory.md
+
+# Lab 3: dataset, trained weights, local venv, Colab artifact archive
+lab_3/data/
+lab_3/checkpoints/
+lab_3/*.zip
+.venv-lab3/
