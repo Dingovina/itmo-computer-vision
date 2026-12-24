@@ -3,7 +3,8 @@
 **Предмет:** Системы компьютерной обработки изображения
 **Язык реализации:** Python 3 (PyTorch, Torchvision); обучение — Google Colab (GPU T4)
 
-Задание — см. [task.md](task.md).
+Задание — см. [task.md](task.md). Подробный конспект теории с определениями
+из первоисточников — [theory.md](theory.md).
 
 **Задача:** бинарная классификация сцен — отличать **горы** от **моря**
 (классы `mountain` и `sea` датасета [Intel Image Classification](https://www.kaggle.com/datasets/puneet6060/intel-image-classification)).
