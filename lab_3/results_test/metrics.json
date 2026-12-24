@@ -1,0 +1,31 @@
+{
+  "split": "test_images (собственный тест-сет)",
+  "n": 61,
+  "accuracy": 0.8688524590163934,
+  "classes": [
+    "mountain",
+    "sea"
+  ],
+  "per_class": {
+    "mountain": {
+      "precision": 0.8,
+      "recall": 1.0,
+      "f1": 0.888888888888889
+    },
+    "sea": {
+      "precision": 1.0,
+      "recall": 0.7241379310344828,
+      "f1": 0.8400000000000001
+    }
+  },
+  "confusion_matrix": [
+    [
+      32,
+      0
+    ],
+    [
+      8,
+      21
+    ]
+  ]
+}
